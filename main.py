@@ -14,7 +14,45 @@ from aiogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
 )
 
-from crypto_pay_api import CryptoPayAsync, CryptoPayConfig
+import aiohttp
+
+class CryptoPayConfig:
+    def __init__(self, token):
+        self.token = token
+
+class CryptoPayAsync:
+    def __init__(self, config):
+        self.token = config.token
+        self.session = None
+
+    async def __aenter__(self):
+        self.session = aiohttp.ClientSession(
+            headers={"Crypto-Pay-API-Token": self.token}
+        )
+        return self
+
+    async def __aexit__(self, *args):
+        await self.session.close()
+
+    async def create_invoice(self, **kwargs):
+        async with self.session.post(
+            "https://pay.crypt.bot/api/createInvoice",
+            json=kwargs
+        ) as response:
+            result = await response.json()
+            if not result.get("ok"):
+                raise Exception(result.get("error", {}).get("name", "CryptoBot error"))
+            return result["result"]
+
+    async def get_invoices(self, invoice_ids):
+        async with self.session.get(
+            "https://pay.crypt.bot/api/getInvoices",
+            params={"invoice_ids": ",".join(map(str, invoice_ids))}
+        ) as response:
+            result = await response.json()
+            if not result.get("ok"):
+                raise Exception("CryptoBot invoice check failed")
+            return result["result"]["items"]
 
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9000976358:AAFm1FFWsOlh77Raw6ecIKLZz9hJb45-WHk")
