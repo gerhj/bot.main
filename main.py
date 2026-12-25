@@ -433,11 +433,10 @@ async def profile(call: CallbackQuery):
             order_count, total_quantity = await cur.fetchone()
     await call.answer()
     await call.message.edit_text(
-        f"👤 @{user['username'] or '—'}\\n"
-        f"🆔 ID: {user['user_id']}\\n"
-        f"💰 Баланс: {user['balance']} dw\\n"
-        f"📦 Оформлено заказов: {order_count}\\n"
-        f"📨 Всего сроков: {total_quantity}",
+        f"👤 @{user['username'] or '—'}\n"
+        f"🆔 ID: {user['user_id']}\n"
+        f"💰 Баланс: {user['balance']} dw\n"
+        f"📦 Оформлено snosov: {order_count}\n",
         reply_markup=profile_kb()
     )
 
