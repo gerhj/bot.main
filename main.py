@@ -290,7 +290,7 @@ def main_menu(uid=0):
     rows = [
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
         [InlineKeyboardButton(text="💳 Пополнить баланс", callback_data="topup")],
-        [InlineKeyboardButton(text="snos", callback_data="service_term")],
+        [InlineKeyboardButton(text="⏳ Срок", callback_data="service_term")],
         [InlineKeyboardButton(text="🆘 Поддержка", callback_data="support")],
     ]
     if uid == ADMIN_ID:
@@ -323,8 +323,8 @@ def profile_kb():
 
 def term_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="snos", callback_data="term_paid")],
-        [InlineKeyboardButton(text="Free snos", callback_data="term_free")],
+        [InlineKeyboardButton(text="Срок", callback_data="term_paid")],
+        [InlineKeyboardButton(text="Free срок", callback_data="term_free")],
         [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back")],
     ])
 
@@ -333,6 +333,7 @@ def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💸 Выдать dw", callback_data="adm_give")],
         [InlineKeyboardButton(text="🎟 Создать промокод", callback_data="adm_promo")],
+        [InlineKeyboardButton(text="📋 Список промокодов", callback_data="adm_promos")],
         [InlineKeyboardButton(text="🗑 Удалить промокод", callback_data="adm_delete_promo")],
         [InlineKeyboardButton(text="👥 Пользователи", callback_data="adm_users")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm_broadcast")],
@@ -424,14 +425,21 @@ async def back_to_menu(call: CallbackQuery, state: FSMContext):
 async def profile(call: CallbackQuery):
     await ensure_user(call.from_user.id, call.from_user.username)
     user = await get_user(call.from_user.id)
+    async with aiosqlite.connect(DB) as db:
+        async with db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(quantity), 0) FROM service_orders WHERE user_id=?",
+            (call.from_user.id,)
+        ) as cur:
+            order_count, total_quantity = await cur.fetchone()
     await call.answer()
     await call.message.edit_text(
-        f"👤 @{user['username'] or '—'}\n"
-        f"🆔 ID: {user['user_id']}\n"
-        f"💰 Баланс: {user['balance']} dw",
+        f"👤 @{user['username'] or '—'}\\n"
+        f"🆔 ID: {user['user_id']}\\n"
+        f"💰 Баланс: {user['balance']} dw\\n"
+        f"📦 Оформлено заказов: {order_count}\\n"
+        f"📨 Всего сроков: {total_quantity}",
         reply_markup=profile_kb()
     )
-
 
 # ============================================================
 # SERVICE TERM / ORDERS
@@ -474,7 +482,7 @@ async def choose_speed(call: CallbackQuery, state: FSMContext):
     await state.set_state(ServiceOrder.quantity)
     await call.answer()
     await call.message.edit_text(
-        "Сколько жалоб отправить?",
+        "Сколько отправить?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="50 (+0 dw)", callback_data="quantity:50:0")],
             [InlineKeyboardButton(text="100 (+1 dw)", callback_data="quantity:100:1")],
@@ -512,9 +520,9 @@ async def choose_quantity(call: CallbackQuery, state: FSMContext):
                 row = await cur.fetchone()
             if not row or row[0] < total:
                 await db.rollback()
-                await call.answer("Недостаточно dw. Пополните баланс.", show_alert=True)
+                await call.answer("Недостаточно средств на балансе.", show_alert=True)
                 await call.message.edit_text(
-                    f"Стоимость заказа: {total} dw.\nНа балансе недостаточно средств.",
+                    f"Стоимость заказа: {total} dw.\nНедостаточно средств на балансе. Пополните баланс и попробуйте снова.",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                         [InlineKeyboardButton(text="Пополнить баланс", callback_data="topup")],
                         [InlineKeyboardButton(text="В меню", callback_data="back")],
@@ -1355,6 +1363,54 @@ async def admin_promo_uses(message: Message, state: FSMContext):
 
     await state.clear()
     await message.answer("Промокод создан.", reply_markup=admin_kb())
+
+
+@router.callback_query(F.data == "adm_promos")
+async def admin_promos_list(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+
+    async with aiosqlite.connect(DB) as db:
+        async with db.execute(
+            """
+            SELECT p.code, p.amount, p.uses_left,
+                   (SELECT COUNT(*) FROM promo_uses pu WHERE pu.code=p.code) AS used_count
+            FROM promos p
+            ORDER BY p.code COLLATE NOCASE
+            """
+        ) as cur:
+            rows = await cur.fetchall()
+
+    await call.answer()
+    if not rows:
+        await call.message.edit_text("📋 Промокодов пока нет.", reply_markup=admin_kb())
+        return
+
+    entries = []
+    for promo_code, amount, uses_left, used_count in rows:
+        total_limit = uses_left + used_count
+        entries.append(
+            f"🎟 {promo_code}\\n"
+            f"Начисление: {amount} dw\\n"
+            f"Использовано: {used_count} из {total_limit}\\n"
+            f"Осталось активаций: {uses_left}"
+        )
+
+    chunks = []
+    current = "📋 Список промокодов:\\n\\n"
+    for entry in entries:
+        addition = entry + "\\n\\n"
+        if len(current) + len(addition) > 3800 and current.strip():
+            chunks.append(current.rstrip())
+            current = ""
+        current += addition
+    if current.strip():
+        chunks.append(current.rstrip())
+
+    await call.message.edit_text(chunks[0], reply_markup=admin_kb())
+    for chunk in chunks[1:]:
+        await call.message.answer(chunk)
 
 
 @router.callback_query(F.data == "adm_delete_promo")
