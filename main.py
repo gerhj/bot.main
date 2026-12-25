@@ -47,6 +47,7 @@ class TopUp(StatesGroup):
     stars_amount = State()
     crypto_amount = State()
     xrocket_amount = State()
+    xrocket_receipt = State()
 
 
 class Promo(StatesGroup):
@@ -57,15 +58,26 @@ class Support(StatesGroup):
     text = State()
 
 
+class ServiceOrder(StatesGroup):
+    speed = State()
+    quantity = State()
+
+
+class FreeProof(StatesGroup):
+    waiting_photos = State()
+
+
 class Admin(StatesGroup):
     give_id = State()
     give_amount = State()
     promo_code = State()
     promo_amount = State()
     promo_uses = State()
+    delete_promo = State()
     broadcast = State()
     message_user = State()
     message_text = State()
+    receipt_amount = State()
 
 
 class AdminReply(StatesGroup):
@@ -117,6 +129,16 @@ async def init_db():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
+        CREATE TABLE IF NOT EXISTS service_orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            speed TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            total_dw INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'new',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE TABLE IF NOT EXISTS payments(
             payment_id TEXT PRIMARY KEY,
             user_id INTEGER NOT NULL,
@@ -135,7 +157,24 @@ async def init_db():
             pay_url TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS xrocket_receipts(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            receipt_url TEXT NOT NULL,
+            amount INTEGER,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_xrocket_receipts_url
+            ON xrocket_receipts(receipt_url);
         """)
+        # Backward-compatible columns for storing text and media in support history.
+        for column, definition in (("file_id", "TEXT"), ("media_type", "TEXT")):
+            try:
+                await db.execute(f"ALTER TABLE ticket_messages ADD COLUMN {column} {definition}")
+            except aiosqlite.OperationalError:
+                pass
         await db.commit()
 
 
@@ -251,7 +290,7 @@ def main_menu(uid=0):
     rows = [
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
         [InlineKeyboardButton(text="💳 Пополнить баланс", callback_data="topup")],
-        [InlineKeyboardButton(text="🎟 Промокод", callback_data="promo")],
+        [InlineKeyboardButton(text="snos", callback_data="service_term")],
         [InlineKeyboardButton(text="🆘 Поддержка", callback_data="support")],
     ]
     if uid == ADMIN_ID:
@@ -274,10 +313,27 @@ def topup_kb():
     ])
 
 
+def profile_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎟 Промокод", callback_data="promo")],
+        [InlineKeyboardButton(text="💳 Пополнить баланс", callback_data="topup")],
+        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back")],
+    ])
+
+
+def term_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="snos", callback_data="term_paid")],
+        [InlineKeyboardButton(text="Free snos", callback_data="term_free")],
+        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back")],
+    ])
+
+
 def admin_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💸 Выдать dw", callback_data="adm_give")],
         [InlineKeyboardButton(text="🎟 Создать промокод", callback_data="adm_promo")],
+        [InlineKeyboardButton(text="🗑 Удалить промокод", callback_data="adm_delete_promo")],
         [InlineKeyboardButton(text="👥 Пользователи", callback_data="adm_users")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm_broadcast")],
         [InlineKeyboardButton(text="✉️ Написать пользователю", callback_data="adm_message")],
@@ -339,7 +395,9 @@ async def start(message: Message, state: FSMContext):
     await state.clear()
     await ensure_user(message.from_user.id, message.from_user.username)
     await message.answer(
-        "Добро пожаловать в debrw!\n\nВыберите действие:",
+        "Добро пожаловать в debrw\n"
+        "Мы даем полную гарантию на свои услуги, и если они вам не помогли вернём вам все средства.\n"
+        "Выберите любое действие ниже👇",
         reply_markup=main_menu(message.from_user.id)
     )
 
@@ -355,7 +413,9 @@ async def back_to_menu(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await call.answer()
     await call.message.edit_text(
-        "Главное меню:",
+        "Добро пожаловать в debrw\n"
+        "Мы даем полную гарантию на свои услуги, и если они вам не помогли вернём вам все средства.\n"
+        "Выберите любое действие ниже👇",
         reply_markup=main_menu(call.from_user.id)
     )
 
@@ -369,8 +429,209 @@ async def profile(call: CallbackQuery):
         f"👤 @{user['username'] or '—'}\n"
         f"🆔 ID: {user['user_id']}\n"
         f"💰 Баланс: {user['balance']} dw",
-        reply_markup=main_menu(call.from_user.id)
+        reply_markup=profile_kb()
     )
+
+
+# ============================================================
+# SERVICE TERM / ORDERS
+# ============================================================
+
+@router.callback_query(F.data == "service_term")
+async def service_term(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    await call.message.edit_text("Выберите вариант:", reply_markup=term_kb())
+
+
+@router.callback_query(F.data == "term_paid")
+async def term_paid(call: CallbackQuery, state: FSMContext):
+    await state.set_state(ServiceOrder.speed)
+    await call.answer()
+    await call.message.edit_text(
+        "С какой скоростью выполнять задачу?\n\n"
+        "Медленно — 1 dw\n"
+        "Быстро — 3 dw",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Медленно (1 dw)", callback_data="speed:slow")],
+            [InlineKeyboardButton(text="Быстро (3 dw)", callback_data="speed:fast")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="service_term")],
+        ])
+    )
+
+
+@router.callback_query(F.data.startswith("speed:"))
+async def choose_speed(call: CallbackQuery, state: FSMContext):
+    if await state.get_state() != ServiceOrder.speed:
+        await call.answer("Сначала выберите вариант заказа.", show_alert=True)
+        return
+    speed_key = call.data.split(":", 1)[1]
+    if speed_key not in ("slow", "fast"):
+        await call.answer("Некорректный выбор.", show_alert=True)
+        return
+    speed_cost = 1 if speed_key == "slow" else 3
+    await state.update_data(speed=speed_key, speed_cost=speed_cost)
+    await state.set_state(ServiceOrder.quantity)
+    await call.answer()
+    await call.message.edit_text(
+        "Сколько жалоб отправить?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="50 (+0 dw)", callback_data="quantity:50:0")],
+            [InlineKeyboardButton(text="100 (+1 dw)", callback_data="quantity:100:1")],
+            [InlineKeyboardButton(text="150 (+2 dw)", callback_data="quantity:150:2")],
+            [InlineKeyboardButton(text="300 (+3 dw)", callback_data="quantity:300:3")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="term_paid")],
+        ])
+    )
+
+
+@router.callback_query(F.data.startswith("quantity:"))
+async def choose_quantity(call: CallbackQuery, state: FSMContext):
+    if await state.get_state() != ServiceOrder.quantity:
+        await call.answer("Сначала выберите скорость.", show_alert=True)
+        return
+    try:
+        _, raw_quantity, raw_extra = call.data.split(":")
+        quantity, extra = int(raw_quantity), int(raw_extra)
+        data = await state.get_data()
+        speed = data["speed"]
+        speed_cost = int(data["speed_cost"])
+        expected_extra = {50: 0, 100: 1, 150: 2, 300: 3}
+        if quantity not in expected_extra or extra != expected_extra[quantity]:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        await call.answer("Некорректный вариант.", show_alert=True)
+        return
+
+    total = speed_cost + extra
+    uid = call.from_user.id
+    async with aiosqlite.connect(DB) as db:
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute("SELECT balance FROM users WHERE user_id=?", (uid,)) as cur:
+                row = await cur.fetchone()
+            if not row or row[0] < total:
+                await db.rollback()
+                await call.answer("Недостаточно dw. Пополните баланс.", show_alert=True)
+                await call.message.edit_text(
+                    f"Стоимость заказа: {total} dw.\nНа балансе недостаточно средств.",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="Пополнить баланс", callback_data="topup")],
+                        [InlineKeyboardButton(text="В меню", callback_data="back")],
+                    ])
+                )
+                await state.clear()
+                return
+            await db.execute("UPDATE users SET balance=balance-? WHERE user_id=?", (total, uid))
+            cur = await db.execute(
+                "INSERT INTO service_orders(user_id,speed,quantity,total_dw) VALUES(?,?,?,?)",
+                (uid, speed, quantity, total)
+            )
+            order_id = cur.lastrowid
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    speed_label = "Медленно" if speed == "slow" else "Быстро"
+    user = await get_user(uid)
+    try:
+        await call.bot.send_message(
+            ADMIN_ID,
+            f"📦 Новая заявка #{order_id}\n"
+            f"Пользователь: @{user['username'] or '—'} ({uid})\n"
+            f"Скорость: {speed_label}\n"
+            f"Количество: {quantity}\n"
+            f"Списано: {total} dw"
+        )
+    except Exception:
+        logging.exception("Failed to notify admin about order %s", order_id)
+    await state.clear()
+    await call.answer()
+    await call.message.edit_text(
+        "Спасибо за ваш заказ, он находится в работе и будет выполнен в ближайшее время",
+        reply_markup=main_menu(uid)
+    )
+
+
+@router.callback_query(F.data == "term_free")
+async def term_free(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    await call.message.edit_text(
+        "Бесплатное получение dw",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Комментарии", callback_data="free_comments")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="service_term")],
+        ])
+    )
+
+
+@router.callback_query(F.data == "free_comments")
+async def free_comments(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await call.answer()
+    await call.message.edit_text(
+        "Для получения бесплатных dw вам нужно оставить 10 комментариев под видео тематики нашего бота. Пример:\n\n"
+        "<code>@escagencybot лучший</code>\n"
+        "<code>@escagencybot реально помогает</code>\n\n"
+        "Отправьте скриншоты в бота по кнопке ниже.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Отправить", callback_data="free_send")],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="term_free")],
+        ])
+    )
+
+
+@router.callback_query(F.data == "free_send")
+async def free_send_start(call: CallbackQuery, state: FSMContext):
+    await state.set_state(FreeProof.waiting_photos)
+    await state.update_data(proof_file_ids=[])
+    await call.answer()
+    await call.message.edit_text(
+        "Отправьте 10 или больше скриншотов с комментариями. Когда закончите, нажмите «Готово».",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Готово", callback_data="free_done")],
+            [InlineKeyboardButton(text="Отмена", callback_data="back")],
+        ])
+    )
+
+
+@router.message(FreeProof.waiting_photos, F.photo)
+async def free_proof_photo(message: Message, state: FSMContext):
+    data = await state.get_data()
+    files = data.get("proof_file_ids", [])
+    files.append(message.photo[-1].file_id)
+    await state.update_data(proof_file_ids=files)
+    await message.answer(f"Скриншот принят: {len(files)}. Нужно не меньше 10.")
+
+
+@router.message(FreeProof.waiting_photos)
+async def free_proof_other(message: Message):
+    await message.answer("Отправляйте именно фотографии-скриншоты. После 10 или более нажмите «Готово».")
+
+
+@router.callback_query(F.data == "free_done")
+async def free_proof_done(call: CallbackQuery, state: FSMContext):
+    if await state.get_state() != FreeProof.waiting_photos:
+        await call.answer("Сначала нажмите «Отправить».", show_alert=True)
+        return
+    data = await state.get_data()
+    files = data.get("proof_file_ids", [])
+    if len(files) < 10:
+        await call.answer(f"Пока {len(files)}. Нужно отправить минимум 10 скриншотов.", show_alert=True)
+        return
+    uid = call.from_user.id
+    user = await get_user(uid)
+    await call.answer("Заявка отправлена администратору.")
+    await call.bot.send_message(
+        ADMIN_ID,
+        f"🆓 Заявка на бесплатные dw\nПользователь: @{user['username'] or '—'} ({uid})\nСкриншотов: {len(files)}"
+    )
+    for index, file_id in enumerate(files, start=1):
+        await call.bot.send_photo(ADMIN_ID, file_id, caption=f"Скриншот {index}/{len(files)} · пользователь {uid}")
+    await state.clear()
+    await call.message.edit_text("Ваши скриншоты отправлены на проверку.", reply_markup=main_menu(uid))
 
 
 # ============================================================
@@ -532,90 +793,164 @@ async def crypto_amount(message: Message, state: FSMContext):
 
 
 # ============================================================
-# CREATE XROCKET PAY API INVOICE (CURRENT)
+# XROCKET RECEIPT LINK (MANUAL VERIFICATION BY ADMIN)
 # ============================================================
 
 @router.callback_query(F.data == "pay_xrocket")
 async def xrocket_begin(call: CallbackQuery, state: FSMContext):
-    await state.set_state(TopUp.xrocket_amount)
+    await state.set_state(TopUp.xrocket_receipt)
     await call.answer()
-    await call.message.edit_text("Введите сумму в dw:", reply_markup=back_kb())
+    await call.message.edit_text(
+        "🚀 Отправьте ссылку на оплаченный чек xRocket.\n\n"
+        "Администратор проверит оплату и вручную зачислит средства. "
+        "Не отправляйте ссылку на неоплаченный счёт.",
+        reply_markup=back_kb()
+    )
 
 
-@router.message(TopUp.xrocket_amount)
-async def xrocket_amount(message: Message, state: FSMContext):
-    try:
-        dw = parse_dw(message.text or "")
-    except (ValueError, AttributeError):
-        await message.answer("Введите корректное целое число.")
+@router.message(TopUp.xrocket_receipt)
+async def xrocket_receipt_submit(message: Message, state: FSMContext):
+    link = (message.text or "").strip()
+    if not (link.startswith("https://") or link.startswith("http://")) or len(link) > 1000:
+        await message.answer("Отправьте корректную ссылку на чек, начинающуюся с https://")
         return
 
-    usdt = (Decimal(dw) * CRYPTO_RATE).quantize(Decimal("0.01"))
-    client_invoice_id = f"debrw_{message.from_user.id}_{uuid.uuid4().hex}"
+    await ensure_user(message.from_user.id, message.from_user.username)
+    async with aiosqlite.connect(DB) as db:
+        try:
+            cur = await db.execute(
+                "INSERT INTO xrocket_receipts(user_id, receipt_url) VALUES(?, ?)",
+                (message.from_user.id, link)
+            )
+        except aiosqlite.IntegrityError:
+            await message.answer("Эта ссылка уже отправлялась. Повторно использовать один чек нельзя.")
+            return
+        receipt_id = cur.lastrowid
+        await db.commit()
 
-    payload = {
-        "priceAmount": str(usdt),
-        "priceCurrency": "USDT",
-        "payoutCurrency": "USDT",
-        "numPayments": 1,
-        "clientInvoiceId": client_invoice_id,
-        "description": f"Пополнение debrw на {dw} dw",
-        "expiresIn": 1800000,
-        "customer": {
-            "id": str(message.from_user.id),
-            "telegramId": str(message.from_user.id),
-            "telegramUsername": message.from_user.username or ""
-        }
-    }
+    admin_markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Проверено — начислить", callback_data=f"xr_receipt_ok:{receipt_id}")],
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"xr_receipt_no:{receipt_id}")]
+    ])
+    await message.bot.send_message(
+        ADMIN_ID,
+        f"🚀 Новая заявка на пополнение xRocket\n"
+        f"Заявка: #{receipt_id}\nПользователь: {message.from_user.full_name}\n"
+        f"ID: {message.from_user.id}\nСсылка на чек: {link}",
+        reply_markup=admin_markup,
+        disable_web_page_preview=True
+    )
+    await state.clear()
+    await message.answer(
+        "✅ Ссылка отправлена администратору. После проверки чек будет подтверждён, "
+        "и баланс пополнится.",
+        reply_markup=main_menu(message.from_user.id)
+    )
 
+
+@router.callback_query(F.data.startswith("xr_receipt_ok:"))
+async def xrocket_receipt_approve(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    receipt_id = int(call.data.split(":", 1)[1])
+    async with aiosqlite.connect(DB) as db:
+        async with db.execute(
+            "SELECT user_id, status FROM xrocket_receipts WHERE id=?", (receipt_id,)
+        ) as cur:
+            row = await cur.fetchone()
+    if not row or row[1] != "pending":
+        await call.answer("Заявка уже обработана или не найдена.", show_alert=True)
+        return
+    await state.set_state(Admin.receipt_amount)
+    await state.update_data(receipt_id=receipt_id)
+    await call.answer()
+    await call.message.answer(
+        f"Введите сумму в dw для заявки #{receipt_id}. Сначала вручную проверьте чек в xRocket: "
+        "он должен быть оплачен и не использован ранее."
+    )
+
+
+@router.message(Admin.receipt_amount)
+async def xrocket_receipt_amount(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
     try:
-        async with aiohttp.ClientSession() as session:
-            invoice = await xrocket_request(
-                session, "POST", "/api/v1/invoices", payload=payload
-            )
+        amount = int((message.text or "").strip())
+        if amount <= 0 or amount > MAX_TOPUP_DW:
+            raise ValueError
+    except ValueError:
+        await message.answer("Введите корректную сумму dw — положительное целое число.")
+        return
 
-        # The Pay API's invoice URL field may be exposed by the app/API
-        # response under one of these common link keys.
-        pay_url = (
-            invoice.get("payUrl")
-            or invoice.get("url")
-            or invoice.get("invoiceUrl")
-            or invoice.get("link")
+    data = await state.get_data()
+    receipt_id = int(data["receipt_id"])
+    async with aiosqlite.connect(DB) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            "SELECT user_id, status FROM xrocket_receipts WHERE id=?", (receipt_id,)
+        ) as cur:
+            row = await cur.fetchone()
+        if not row or row[1] != "pending":
+            await db.rollback()
+            await state.clear()
+            await message.answer("Заявка уже обработана или не найдена.", reply_markup=admin_kb())
+            return
+        uid = row[0]
+        cur = await db.execute(
+            "UPDATE xrocket_receipts SET amount=?, status='approved' WHERE id=? AND status='pending'",
+            (amount, receipt_id)
         )
-        provider_id = invoice.get("id") or invoice.get("invoiceId") or client_invoice_id
-
-        if not pay_url:
-            raise RuntimeError(
-                "Инвойс создан, но API не вернул распознанное поле ссылки. "
-                f"Ответ API: {invoice}"
-            )
-
-        await save_invoice(
-            f"xrocket:{client_invoice_id}",
-            provider_id,
-            message.from_user.id,
-            dw,
-            "xrocket",
-            pay_url
+        if cur.rowcount != 1:
+            await db.rollback()
+            await state.clear()
+            await message.answer("Заявка уже обработана.", reply_markup=admin_kb())
+            return
+        payment_cur = await db.execute(
+            "INSERT OR IGNORE INTO payments(payment_id,user_id,amount,method) VALUES(?,?,?,'xrocket_receipt')",
+            (f"xrocket_receipt:{receipt_id}", uid, amount)
         )
+        if payment_cur.rowcount != 1:
+            await db.rollback()
+            await state.clear()
+            await message.answer("Эта заявка уже была зачислена.", reply_markup=admin_kb())
+            return
+        await db.execute("UPDATE users SET balance=balance+? WHERE user_id=?", (amount, uid))
+        await db.commit()
 
-        await state.clear()
-        await message.answer(
-            f"🚀 Счёт xRocket создан\n"
-            f"Сумма: {usdt} USDT\n"
-            f"Начисление: {dw} dw",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Оплатить в xRocket", url=pay_url)],
-                [InlineKeyboardButton(text="В меню", callback_data="back")]
-            ])
-        )
-
+    await state.clear()
+    await message.answer(f"✅ Заявка #{receipt_id}: начислено {amount} dw пользователю {uid}.", reply_markup=admin_kb())
+    try:
+        await message.bot.send_message(uid, f"✅ Чек xRocket подтверждён! Баланс пополнен на {amount} dw.", reply_markup=main_menu(uid))
     except Exception:
-        logging.exception("xRocket invoice creation failed")
-        await message.answer(
-            "Не удалось создать счёт xRocket. Проверьте токен, версию API Current "
-            "и доступность USDT для приложения."
+        logging.exception("Could not notify user about approved xRocket receipt")
+
+
+@router.callback_query(F.data.startswith("xr_receipt_no:"))
+async def xrocket_receipt_reject(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    receipt_id = int(call.data.split(":", 1)[1])
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute(
+            "UPDATE xrocket_receipts SET status='rejected' WHERE id=? AND status='pending'",
+            (receipt_id,)
         )
+        await db.commit()
+    if cur.rowcount:
+        async with aiosqlite.connect(DB) as db:
+            async with db.execute("SELECT user_id FROM xrocket_receipts WHERE id=?", (receipt_id,)) as cur2:
+                row = await cur2.fetchone()
+        if row:
+            try:
+                await call.bot.send_message(row[0], "❌ Чек xRocket не прошёл проверку. Если считаете это ошибкой, обратитесь в поддержку.")
+            except Exception:
+                pass
+        await call.answer("Заявка отклонена.")
+        await call.message.answer(f"Заявка #{receipt_id} отклонена.")
+    else:
+        await call.answer("Заявка уже обработана или не найдена.", show_alert=True)
 
 
 # ============================================================
@@ -744,7 +1079,7 @@ async def promo_redeem(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(
         f"✅ Начислено {promo['amount']} dw.",
-        reply_markup=main_menu(message.from_user.id)
+        reply_markup=profile_kb()
     )
 
 
@@ -761,41 +1096,73 @@ async def support_begin(call: CallbackQuery, state: FSMContext):
 
 @router.message(Support.text)
 async def support_send(message: Message, state: FSMContext):
-    if not message.text:
-        await message.answer("Пожалуйста, отправьте текстовое сообщение.")
-        return
-
+    text_value = message.text or message.caption or ("[Фото]" if message.photo else "[Вложение]")
+    file_id = message.photo[-1].file_id if message.photo else None
+    media_type = "photo" if message.photo else None
     data = await state.get_data()
     ticket_id = data.get("ticket_id")
 
     async with aiosqlite.connect(DB) as db:
         if ticket_id:
             await db.execute(
-                "INSERT INTO ticket_messages(ticket_id,sender_id,text) VALUES(?,?,?)",
-                (ticket_id, message.from_user.id, message.text)
+                "INSERT INTO ticket_messages(ticket_id,sender_id,text,file_id,media_type) VALUES(?,?,?,?,?)",
+                (ticket_id, message.from_user.id, text_value, file_id, media_type)
             )
         else:
             cur = await db.execute(
                 "INSERT INTO tickets(user_id,text) VALUES(?,?)",
-                (message.from_user.id, message.text)
+                (message.from_user.id, text_value)
             )
             ticket_id = cur.lastrowid
+            if file_id:
+                await db.execute(
+                    "INSERT INTO ticket_messages(ticket_id,sender_id,text,file_id,media_type) VALUES(?,?,?,?,?)",
+                    (ticket_id, message.from_user.id, text_value, file_id, media_type)
+                )
         await db.commit()
 
     await state.clear()
-    await message.answer(
-        "Обращение отправлено. Ожидайте ответа.",
-        reply_markup=main_menu(message.from_user.id)
-    )
+    await message.answer("Обращение отправлено. Ожидайте ответа.", reply_markup=main_menu(message.from_user.id))
+    user_label = f"@{message.from_user.username or '—'} ({message.from_user.id})"
     await message.bot.send_message(
         ADMIN_ID,
-        f"🎫 Обращение #{ticket_id}\n"
-        f"От: @{message.from_user.username or '—'} ({message.from_user.id})\n\n"
-        f"{message.text}",
+        f"🎫 Обращение #{ticket_id}\nОт: {user_label}\n\n{text_value}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="История переписки", callback_data=f"ticket_history:{ticket_id}")],
             [InlineKeyboardButton(text="Ответить", callback_data=f"ticket_reply:{ticket_id}")]
         ])
     )
+
+
+@router.callback_query(F.data.startswith("ticket_history:"))
+async def ticket_history(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    ticket_id = int(call.data.split(":", 1)[1])
+    async with aiosqlite.connect(DB) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT sender_id,text,file_id,media_type,created_at FROM ticket_messages WHERE ticket_id=? ORDER BY id",
+            (ticket_id,)
+        ) as cur:
+            rows = await cur.fetchall()
+        async with db.execute("SELECT user_id,text,created_at FROM tickets WHERE id=?", (ticket_id,)) as cur:
+            ticket = await cur.fetchone()
+    await call.answer()
+    if not ticket:
+        await call.message.answer("Обращение не найдено.")
+        return
+    await call.message.answer(f"📚 История обращения #{ticket_id} · пользователь {ticket['user_id']}\nПервое сообщение: {ticket['text']}")
+    if not rows:
+        await call.message.answer("Дополнительных сообщений пока нет.")
+    for row in rows:
+        role = "Администратор" if row["sender_id"] == ADMIN_ID else f"Пользователь {row['sender_id']}"
+        caption = f"{role} · {row['created_at']}\n{row['text']}"
+        if row["file_id"] and row["media_type"] == "photo":
+            await call.bot.send_photo(ADMIN_ID, row["file_id"], caption=caption[:1024])
+        else:
+            await call.message.answer(caption[:4000])
 
 
 @router.callback_query(F.data.startswith("ticket_reply:"))
@@ -990,6 +1357,35 @@ async def admin_promo_uses(message: Message, state: FSMContext):
     await message.answer("Промокод создан.", reply_markup=admin_kb())
 
 
+@router.callback_query(F.data == "adm_delete_promo")
+async def admin_delete_promo_begin(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID:
+        await call.answer("Нет доступа.", show_alert=True)
+        return
+    await state.set_state(Admin.delete_promo)
+    await call.answer()
+    await call.message.edit_text("Введите точный код промокода для удаления:", reply_markup=back_kb())
+
+
+@router.message(Admin.delete_promo)
+async def admin_delete_promo(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        return
+    code = (message.text or "").strip()
+    if not code:
+        await message.answer("Введите код промокода текстом.")
+        return
+    async with aiosqlite.connect(DB) as db:
+        cur = await db.execute("DELETE FROM promos WHERE code=?", (code,))
+        await db.execute("DELETE FROM promo_uses WHERE code=?", (code,))
+        await db.commit()
+    await state.clear()
+    if cur.rowcount:
+        await message.answer(f"Промокод {code} удалён.", reply_markup=admin_kb())
+    else:
+        await message.answer("Промокод не найден.", reply_markup=admin_kb())
+
+
 @router.callback_query(F.data == "adm_users")
 async def admin_users(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID:
@@ -1129,9 +1525,8 @@ async def admin_tickets(call: CallbackQuery):
         await call.message.answer(
             f"#{row['id']} | Пользователь {row['user_id']}\n\n{row['text']}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(
-                    text="Ответить", callback_data=f"ticket_reply:{row['id']}"
-                )]
+                [InlineKeyboardButton(text="История переписки", callback_data=f"ticket_history:{row['id']}")],
+                [InlineKeyboardButton(text="Ответить", callback_data=f"ticket_reply:{row['id']}")]
             ])
         )
 
