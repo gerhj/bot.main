@@ -290,7 +290,7 @@ def main_menu(uid=0):
     rows = [
         [InlineKeyboardButton(text="👤 Профиль", callback_data="profile")],
         [InlineKeyboardButton(text="💳 Пополнить баланс", callback_data="topup")],
-        [InlineKeyboardButton(text="⏳ Срок", callback_data="service_term")],
+        [InlineKeyboardButton(text="snos", callback_data="service_term")],
         [InlineKeyboardButton(text="🆘 Поддержка", callback_data="support")],
     ]
     if uid == ADMIN_ID:
@@ -323,8 +323,8 @@ def profile_kb():
 
 def term_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Срок", callback_data="term_paid")],
-        [InlineKeyboardButton(text="Free срок", callback_data="term_free")],
+        [InlineKeyboardButton(text="snos", callback_data="term_paid")],
+        [InlineKeyboardButton(text="Free snos", callback_data="term_free")],
         [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="back")],
     ])
 
